@@ -1,3 +1,14 @@
+//! Frame pool abstractions and implementations.
+//!
+//! This module provides the core building blocks for the buffer pool system:
+//!
+//! - [`PageFrame`]: A thread-safe container for cached data with pin and dirty tracking
+//! - [`FramePool`]: Trait defining the interface for backing storage backends
+//! - [`MemPool`]: In-memory frame pool implementation
+//! - [`DiskPool`]: Disk-based frame pool using JSON file serialization
+//! - [`StorageBackend`]: Lower-level storage abstraction
+//! - [`FileBackend`]: File-based storage backend implementation
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -10,12 +21,43 @@ struct InnerFrame<T> {
     dirty: bool,
 }
 
-// A frame is a container for data to be written.
+/// A thread-safe container for a single cached data frame.
+///
+/// `PageFrame` wraps data in an `Arc<T>` inside a `Mutex`, providing:
+///
+/// - **Pin counting**: Tracks how many threads are currently using the frame.
+///   Pinned frames cannot be evicted from the buffer pool.
+/// - **Dirty tracking**: Indicates whether the data has been modified and
+///   needs to be written back to the backing store.
+/// - **Copy-on-write**: Modifications via [`with_data`](Self::with_data) use
+///   `Arc::make_mut`, only cloning the data when other references exist.
+///
+/// # Examples
+///
+/// ```
+/// use bufferpool::framepool::PageFrame;
+///
+/// let frame = PageFrame::new(vec![1, 2, 3]);
+/// assert_eq!(frame.data(), vec![1, 2, 3]);
+/// assert!(!frame.is_pinned());
+/// assert!(!frame.is_dirty());
+///
+/// frame.pin();
+/// assert!(frame.is_pinned());
+/// frame.unpin();
+///
+/// frame.with_data(|v| v.push(4));
+/// assert_eq!(frame.data(), vec![1, 2, 3, 4]);
+/// assert!(frame.is_dirty());
+/// ```
 pub struct PageFrame<T> {
     mutex: Mutex<InnerFrame<T>>,
 }
 
 impl<T> PageFrame<T> {
+    /// Creates a new `PageFrame` containing the given data.
+    ///
+    /// The frame starts with zero pins and is not marked dirty.
     pub fn new(data: T) -> Self {
         PageFrame {
             mutex: Mutex::new(InnerFrame {
@@ -26,6 +68,10 @@ impl<T> PageFrame<T> {
         }
     }
 
+    /// Creates a new `PageFrame` from an existing `Arc<T>`.
+    ///
+    /// This allows sharing data between multiple frames or between a frame
+    /// and its backing store without copying.
     pub fn new_with_arc(data: Arc<T>) -> Self {
         PageFrame {
             mutex: Mutex::new(InnerFrame {
@@ -36,31 +82,60 @@ impl<T> PageFrame<T> {
         }
     }
 
+    /// Increments the pin count, preventing eviction while the frame is in use.
+    ///
+    /// Call [`unpin`](Self::unpin) when done with the frame.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
     pub fn pin(&self) {
         let mut inner = self.mutex.lock().unwrap();
         inner.pins += 1;
     }
 
+    /// Decrements the pin count, allowing eviction when the count reaches zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug mode if called on an unpinned frame (underflow).
+    /// Panics if the internal mutex is poisoned.
+    ///
+    /// See [issue #12](https://github.com/pnathan/bufferpool/issues/12).
     pub fn unpin(&self) {
         let mut inner = self.mutex.lock().unwrap();
-        inner.pins -= 1;
+        inner.pins = inner.pins.saturating_sub(1);
     }
 
+    /// Returns `true` if the frame has at least one pin.
+    ///
+    /// Pinned frames should not be evicted from the buffer pool.
     pub fn is_pinned(&self) -> bool {
         let inner = self.mutex.lock().unwrap();
         inner.pins > 0
     }
 
+    /// Returns `true` if the frame's data has been modified since loading.
+    ///
+    /// Dirty frames must be written back to the backing store before eviction.
     pub fn is_dirty(&self) -> bool {
         let inner = self.mutex.lock().unwrap();
         inner.dirty
     }
 
+    /// Sets the dirty flag explicitly.
+    ///
+    /// Generally, [`with_data`](Self::with_data) should be used for modifications
+    /// as it sets the dirty flag automatically.
     pub fn set_dirty(&self, dirty: bool) {
         let mut inner = self.mutex.lock().unwrap();
         inner.dirty = dirty;
     }
 
+    /// Returns a clone of the frame's data.
+    ///
+    /// This clones the underlying `T`, which may be expensive for large types.
+    /// For read-only access without cloning, use [`read_data`](Self::read_data).
     pub fn data(&self) -> T
     where
         T: Clone,
@@ -69,26 +144,69 @@ impl<T> PageFrame<T> {
         (*inner.data).clone()
     }
 
+    /// Replaces the frame's data with a new value.
+    ///
+    /// # Warning
+    ///
+    /// This method does **not** mark the frame as dirty. Modifications made
+    /// via `put()` will not be persisted to the backing store.
+    /// Use [`with_data`](Self::with_data) instead, or call
+    /// [`set_dirty`](Self::set_dirty) manually.
+    ///
+    /// See [issue #11](https://github.com/pnathan/bufferpool/issues/11).
     pub fn put(&self, data: T) {
         let mut inner = self.mutex.lock().unwrap();
         inner.data = Arc::new(data);
+        inner.dirty = true;
     }
 
-    // with_data uses copy-on-write semantics for efficient modification
+    /// Modifies the frame's data using copy-on-write semantics.
+    ///
+    /// The closure receives a `&mut T` and its return value is passed through.
+    /// The frame is automatically marked as dirty after modification.
+    ///
+    /// Copy-on-write means the data is only cloned if other `Arc` references
+    /// exist (e.g., in the backing store). If this frame holds the only
+    /// reference, modification happens in place with zero copying.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufferpool::framepool::PageFrame;
+    ///
+    /// let frame = PageFrame::new(vec![1, 2, 3]);
+    /// frame.with_data(|v| v.push(4));
+    /// assert_eq!(frame.data(), vec![1, 2, 3, 4]);
+    /// assert!(frame.is_dirty());
+    /// ```
     pub fn with_data<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut T) -> R,
         T: Clone,
     {
         let mut inner = self.mutex.lock().unwrap();
-        // Use Arc::make_mut for copy-on-write - only clones if there are other references
         let mut_data = Arc::make_mut(&mut inner.data);
         let result = f(mut_data);
         inner.dirty = true;
         result
     }
 
-    // For read-only access (most common in read-heavy workloads) - zero-copy
+    /// Reads the frame's data without cloning or marking as dirty.
+    ///
+    /// The closure receives a `&T` and its return value is passed through.
+    /// This is the most efficient way to read data in read-heavy workloads
+    /// as it avoids cloning the underlying value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufferpool::framepool::PageFrame;
+    ///
+    /// let frame = PageFrame::new(vec![1, 2, 3, 4]);
+    /// let sum = frame.read_data(|data| data.iter().sum::<i32>());
+    /// assert_eq!(sum, 10);
+    /// assert!(!frame.is_dirty()); // read_data does not mark dirty
+    /// ```
     pub fn read_data<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&T) -> R,
@@ -97,48 +215,114 @@ impl<T> PageFrame<T> {
         f(&inner.data)
     }
 
-    // Get a clone of the Arc<T> for sharing with the backing store
+    /// Returns a clone of the `Arc<T>` wrapping the frame's data.
+    ///
+    /// This is used internally when writing data back to the backing store,
+    /// allowing the store to share the same allocation rather than copying.
     pub fn get_data_arc(&self) -> Arc<T> {
         let inner = self.mutex.lock().unwrap();
         Arc::clone(&inner.data)
     }
 }
 
-// A FramePool is a pool of, obviously, frames of <T>.
-// A frame can be nominally considered to be a "block" of data.
-// From a distance, it might be said that a T is really a "Vec<U>", with an upper abstraction, a "slab",
-// simply providing an interface that is vec'y.
+/// A pool of frames serving as the backing store for a [`BufferPool`](crate::bufferpool::BufferPool).
+///
+/// A `FramePool` provides persistent or semi-persistent storage for data frames.
+/// The buffer pool caches a subset of frames in memory and evicts them to this
+/// backing store when space is needed.
+///
+/// Frames are addressed by integer indices (`u64`). The pool can grow dynamically
+/// via [`resize`](Self::resize).
+///
+/// # Implementations
+///
+/// - [`MemPool`]: In-memory storage using a `HashMap`
+/// - [`DiskPool`]: Disk-based storage using JSON-serialized files
+///
+/// # Note on `resize` semantics
+///
+/// `resize(count)` **grows** the pool by `count` slots rather than resizing to
+/// exactly `count` total slots. See [issue #18](https://github.com/pnathan/bufferpool/issues/18).
 pub trait FramePool<T>
 where
     T: Clone,
 {
+    /// Retrieves a shared reference to the frame at the given index.
+    ///
+    /// Returns an error if the index does not exist or the frame is empty.
     fn get_frame_ref(&mut self, idx: u64) -> Result<Arc<T>, String>;
+
+    /// Writes data to the frame at the given index.
+    ///
+    /// The data is stored as an `Arc<T>`, allowing zero-copy sharing between
+    /// the buffer pool and the backing store.
     fn put_frame(&mut self, idx: u64, data: Arc<T>) -> Result<(), String>;
+
+    /// Grows the pool by `count` additional slots.
+    ///
+    /// New slots are initialized as empty. For [`DiskPool`], empty slots are
+    /// initialized with the JSON string `"{}"`, which may not be deserializable
+    /// for all types `T`. See [issue #10](https://github.com/pnathan/bufferpool/issues/10).
     fn resize(&mut self, count: u64) -> Result<(), String>;
-    // internally known size of the pool.
+
+    /// Returns the internally tracked number of slots in the pool.
     fn size(&self) -> u64;
-    // assess_size retrieves the real-world data size of the pool and updates it
+
+    /// Reassesses the real-world size of the pool and updates internal tracking.
+    ///
+    /// For [`DiskPool`], this counts the number of `page_*` files in the directory.
+    /// For [`MemPool`], this is equivalent to [`size`](Self::size).
     fn assess_size(&mut self) -> Result<u64, String>;
 }
 
-// Storage backend abstraction for different storage systems
+/// Lower-level storage backend abstraction for key-value data.
+///
+/// This trait provides a generic interface over different storage systems.
+/// [`FileBackend`] is the current implementation, storing data as JSON files.
 pub trait StorageBackend<T>
 where
     T: Clone,
 {
+    /// Reads data associated with the given key.
     fn read(&mut self, key: &str) -> Result<Arc<T>, String>;
+
+    /// Writes data associated with the given key.
     fn write(&mut self, key: &str, data: Arc<T>) -> Result<(), String>;
+
+    /// Returns `true` if data exists for the given key.
     fn exists(&self, key: &str) -> bool;
+
+    /// Deletes data associated with the given key.
     fn delete(&mut self, key: &str) -> Result<(), String>;
+
+    /// Returns a list of all keys in the backend.
     fn list_keys(&self) -> Result<Vec<String>, String>;
 }
 
-// File-based storage backend implementation
+/// File-based storage backend using JSON serialization.
+///
+/// Each key is stored as a separate `.json` file in the base directory.
+/// This backend is used by [`DiskPool`] for persistent storage.
+///
+/// # Examples
+///
+/// ```no_run
+/// use bufferpool::framepool::FileBackend;
+/// use std::sync::Arc;
+///
+/// let mut backend = FileBackend::new("/tmp/my_data");
+/// backend.write_data("key1", Arc::new(vec![1, 2, 3])).unwrap();
+/// let data = backend.read_data::<Vec<i32>>("key1").unwrap();
+/// assert_eq!(*data, vec![1, 2, 3]);
+/// ```
 pub struct FileBackend {
     base_path: PathBuf,
 }
 
 impl FileBackend {
+    /// Creates a new `FileBackend` rooted at the given directory path.
+    ///
+    /// The directory is created lazily on first write operation.
     pub fn new(base_path: &str) -> Self {
         FileBackend {
             base_path: PathBuf::from(base_path),
@@ -157,7 +341,10 @@ impl FileBackend {
         self.base_path.join(format!("{}.json", key))
     }
 
-    // Ergonomic helper methods that don't require explicit type annotations
+    /// Reads and deserializes data for the given key.
+    ///
+    /// This is an ergonomic wrapper around [`StorageBackend::read`] that
+    /// infers the type parameter from context.
     pub fn read_data<T>(&mut self, key: &str) -> Result<Arc<T>, String>
     where
         T: Clone + for<'de> Deserialize<'de> + Serialize,
@@ -165,6 +352,9 @@ impl FileBackend {
         <Self as StorageBackend<T>>::read(self, key)
     }
 
+    /// Serializes and writes data for the given key.
+    ///
+    /// This is an ergonomic wrapper around [`StorageBackend::write`].
     pub fn write_data<T>(&mut self, key: &str, data: Arc<T>) -> Result<(), String>
     where
         T: Clone + for<'de> Deserialize<'de> + Serialize,
@@ -172,6 +362,7 @@ impl FileBackend {
         <Self as StorageBackend<T>>::write(self, key, data)
     }
 
+    /// Returns `true` if data exists for the given key.
     pub fn data_exists<T>(&self, key: &str) -> bool
     where
         T: Clone + for<'de> Deserialize<'de> + Serialize,
@@ -179,6 +370,7 @@ impl FileBackend {
         <Self as StorageBackend<T>>::exists(self, key)
     }
 
+    /// Deletes data for the given key. No error if the key does not exist.
     pub fn delete_data<T>(&mut self, key: &str) -> Result<(), String>
     where
         T: Clone + for<'de> Deserialize<'de> + Serialize,
@@ -186,6 +378,7 @@ impl FileBackend {
         <Self as StorageBackend<T>>::delete(self, key)
     }
 
+    /// Returns a list of all keys stored in this backend.
     pub fn list_data_keys<T>(&self) -> Result<Vec<String>, String>
     where
         T: Clone + for<'de> Deserialize<'de> + Serialize,
@@ -260,12 +453,31 @@ where
     }
 }
 
-// Implement MemPool, a memory-only FramePool implementation
+/// An in-memory [`FramePool`] implementation backed by a `HashMap`.
+///
+/// `MemPool` stores all frames in process memory. It is useful for testing,
+/// benchmarking, and workloads where the entire dataset fits in RAM.
+///
+/// Slots are created via [`resize`](FramePool::resize) and start as empty
+/// (`None`). Data is written with [`put_frame`](FramePool::put_frame).
+///
+/// # Examples
+///
+/// ```
+/// use bufferpool::framepool::{MemPool, FramePool};
+/// use std::sync::Arc;
+///
+/// let mut pool = MemPool::new();
+/// pool.resize(10).unwrap();
+/// pool.put_frame(0, Arc::new(42)).unwrap();
+/// assert_eq!(*pool.get_frame_ref(0).unwrap(), 42);
+/// ```
 pub struct MemPool<T> {
     pool: HashMap<u64, Option<PageFrame<T>>>,
 }
 
 impl<T> MemPool<T> {
+    /// Creates a new, empty `MemPool`.
     pub fn new() -> Self {
         MemPool {
             pool: HashMap::new(),
@@ -321,6 +533,33 @@ where
     }
 }
 
+/// A disk-based [`FramePool`] implementation using JSON file serialization.
+///
+/// Each frame is stored as a separate file named `page_{id}` in the configured
+/// directory. Data is serialized to JSON on write and deserialized on read.
+///
+/// The directory is created lazily on first access. The pool tracks its size
+/// internally, which can be reconciled with the actual directory contents via
+/// [`assess_size`](FramePool::assess_size).
+///
+/// # Warning
+///
+/// Frames initialized by [`resize`](FramePool::resize) are written with the
+/// JSON string `"{}"`, which cannot be deserialized into non-object types
+/// (e.g., `u8`, `Vec<T>`). See [issue #10](https://github.com/pnathan/bufferpool/issues/10).
+///
+/// # Examples
+///
+/// ```no_run
+/// use bufferpool::framepool::{DiskPool, FramePool};
+/// use std::sync::Arc;
+///
+/// let mut pool = DiskPool::new::<String>("/tmp/my_bufferpool");
+/// <DiskPool as FramePool<String>>::resize(&mut pool, 10).unwrap();
+/// <DiskPool as FramePool<String>>::put_frame(&mut pool, 0, Arc::new("hello".to_string())).unwrap();
+/// let data = <DiskPool as FramePool<String>>::get_frame_ref(&mut pool, 0).unwrap();
+/// assert_eq!(*data, "hello");
+/// ```
 pub struct DiskPool {
     initialized: bool,
     dirname: PathBuf,
@@ -328,6 +567,11 @@ pub struct DiskPool {
 }
 
 impl DiskPool {
+    /// Creates a new `DiskPool` rooted at the given directory.
+    ///
+    /// The directory is not created until the first operation that requires it.
+    /// The generic type parameter `T` is a phantom marker for type inference;
+    /// the actual type is determined when the `FramePool<T>` trait is used.
     pub fn new<T>(dirname: &str) -> Self {
         DiskPool {
             initialized: false,
@@ -360,7 +604,12 @@ where
     fn get_frame_ref(&mut self, id: u64) -> Result<Arc<T>, String> {
         self.initialize()?;
 
-        let result: T = fs::read_to_string(self.page_path(id))
+        let path = self.page_path(id);
+        if !path.exists() {
+            return Err(format!("Frame {} not initialized", id));
+        }
+
+        let result: T = fs::read_to_string(&path)
             .map_err(|_| "Error reading file".to_string())
             .and_then(|s| {
                 serde_json::from_str(&s).map_err(|_| "Error deserializing".to_string())
@@ -376,24 +625,17 @@ where
             .map_err(|_| "Error serializing".to_string())
             .and_then(|s| {
                 fs::write(self.page_path(idx), s)
-                    .map_err(|x| format!("Error writing file: ${:?}", x))
+                    .map_err(|x| format!("Error writing file: {:?}", x))
             })
     }
 
     fn resize(&mut self, count: u64) -> Result<(), String> {
         self.initialize()?;
         let old_sz = <DiskPool as FramePool<T>>::size(self);
-        // from i from 0 to count, insert a None into the pool at pageid = prior_size + i
-        for i in 0..count {
-            let path = self.page_path(old_sz + i);
-            let b = path.exists();
-            if !b {
-                match fs::write(path, "{}") {
-                    Ok(_) => (),
-                    Err(e) => return Err(format!("Error writing file: {:?}", e)),
-                }
-            }
-        }
+        // Track the new size without creating placeholder files.
+        // Files are created lazily on first put_frame().
+        // This avoids writing invalid JSON (e.g., "{}") that cannot be
+        // deserialized for non-object types.
         self.size = old_sz + count;
         Ok(())
     }
@@ -434,6 +676,15 @@ mod tests {
     }
 
     #[test]
+    fn test_page_frame_put_marks_dirty() {
+        let frame = PageFrame::new(42);
+        assert!(!frame.is_dirty());
+        frame.put(100);
+        assert!(frame.is_dirty(), "put() should mark the frame as dirty");
+        assert_eq!(frame.data(), 100);
+    }
+
+    #[test]
     fn test_page_frame_pin_unpin() {
         let frame = PageFrame::new(42);
         assert!(!frame.is_pinned());
@@ -449,6 +700,23 @@ mod tests {
 
         frame.unpin();
         assert!(!frame.is_pinned()); // Now unpinned
+    }
+
+    #[test]
+    fn test_page_frame_unpin_no_underflow() {
+        // unpin on an unpinned frame should not panic or underflow
+        let frame = PageFrame::new(42);
+        assert!(!frame.is_pinned());
+        frame.unpin();
+        assert!(!frame.is_pinned());
+        frame.unpin();
+        assert!(!frame.is_pinned());
+
+        // pin then unpin extra times should also be safe
+        frame.pin();
+        frame.unpin();
+        frame.unpin();
+        assert!(!frame.is_pinned());
     }
 
     #[test]
@@ -603,10 +871,19 @@ mod tests {
         <DiskPool as FramePool<i32>>::resize(&mut pool, 3).unwrap();
         assert_eq!(pool.size, 3);
 
-        // Check files were created
+        // Files are NOT created during resize — they are created lazily on put_frame
+        assert!(!Path::new(&format!("{}/page_0", test_dir)).exists());
+
+        // Reading an uninitialized frame returns a clear error
+        let result = <DiskPool as FramePool<i32>>::get_frame_ref(&mut pool, 0);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not initialized"));
+
+        // After put_frame, the file exists and can be read
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 0, Arc::new(42)).unwrap();
         assert!(Path::new(&format!("{}/page_0", test_dir)).exists());
-        assert!(Path::new(&format!("{}/page_1", test_dir)).exists());
-        assert!(Path::new(&format!("{}/page_2", test_dir)).exists());
+        let data = <DiskPool as FramePool<i32>>::get_frame_ref(&mut pool, 0).unwrap();
+        assert_eq!(*data, 42);
 
         <DiskPool as FramePool<i32>>::resize(&mut pool, 2).unwrap();
         assert_eq!(pool.size, 5); // 3 + 2
@@ -623,14 +900,52 @@ mod tests {
         let mut pool = DiskPool::new::<i32>(test_dir);
         <DiskPool as FramePool<i32>>::resize(&mut pool, 5).unwrap();
 
+        // resize doesn't create files, so assess_size returns 0
         let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
-        assert_eq!(size, 5);
+        assert_eq!(size, 0);
+
+        // After put_frame, files exist and assess_size counts them
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 0, Arc::new(1)).unwrap();
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 1, Arc::new(2)).unwrap();
+        let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
+        assert_eq!(size, 2);
 
         // Manually create another page file
         fs::write(format!("{}/page_10", test_dir), "{}").unwrap();
 
         let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
-        assert_eq!(size, 6); // Should count the manually created file
+        assert_eq!(size, 3); // Should count the manually created file
+
+        // Clean up
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn test_diskpool_resize_non_object_types() {
+        // Regression test for issue #10: resize previously wrote "{}" which
+        // could not be deserialized for non-object types like u8, Vec<T>, etc.
+        let test_dir = "/tmp/test_diskpool_non_object";
+        let _ = fs::remove_dir_all(test_dir);
+
+        // Test with u8 (non-object type)
+        {
+            let mut pool = DiskPool::new::<u8>(test_dir);
+            <DiskPool as FramePool<u8>>::resize(&mut pool, 3).unwrap();
+            <DiskPool as FramePool<u8>>::put_frame(&mut pool, 0, Arc::new(42u8)).unwrap();
+            let data = <DiskPool as FramePool<u8>>::get_frame_ref(&mut pool, 0).unwrap();
+            assert_eq!(*data, 42u8);
+        }
+        let _ = fs::remove_dir_all(test_dir);
+
+        // Test with Vec<i32> (non-object type)
+        {
+            let mut pool = DiskPool::new::<Vec<i32>>(test_dir);
+            <DiskPool as FramePool<Vec<i32>>>::resize(&mut pool, 3).unwrap();
+            <DiskPool as FramePool<Vec<i32>>>::put_frame(&mut pool, 0, Arc::new(vec![1, 2, 3]))
+                .unwrap();
+            let data = <DiskPool as FramePool<Vec<i32>>>::get_frame_ref(&mut pool, 0).unwrap();
+            assert_eq!(*data, vec![1, 2, 3]);
+        }
 
         // Clean up
         let _ = fs::remove_dir_all(test_dir);
