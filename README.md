@@ -6,9 +6,9 @@ Different implementations of a buffer pool, designed around prior experiences wi
 
 | Language | Status | Description |
 |----------|--------|-------------|
-| **Rust** | Gold standard | Full-featured with `Arc<T>` copy-on-write, pluggable eviction, `MemPool`/`DiskPool` backends, iterator support, and benchmarking |
+| **Rust** | Gold standard | Full-featured with `Arc<T>` copy-on-write, pluggable eviction, `MemPool`/`DiskPool` backends, iterator support, and benchmarking. Written after the Go edition proved too buggy to maintain. |
 | **Python** | Prototype | Pure stdlib Python for testing ideas and experimenting |
-| **Go** | Half done | In-progress implementation for personal projects |
+| **Go** | Abandoned | Became excessively buggy; superseded by the Rust implementation |
 | **Common Lisp** | Planned | Future sophisticated implementation |
 
 ## Rust (Gold Standard)
@@ -82,9 +82,9 @@ Pure stdlib Python, no third-party dependencies.
 python3 -m unittest test_bufferpool.py -v
 ```
 
-## Go (Half Done)
+## Go (Abandoned)
 
-In-progress implementation. See `go/src/bufferpool/` for the current state.
+The Go implementation became excessively buggy and was superseded by the Rust edition. Kept for historical reference. See `go/src/bufferpool/`.
 
 ## CI/CD
 

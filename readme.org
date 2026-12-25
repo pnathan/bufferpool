@@ -27,13 +27,11 @@ python3 -m unittest test_bufferpool.py -v
 
 ** Go
 
-Go: half done.
-
-This will be used in my own projects.
+Abandoned. The Go implementation became excessively buggy and was not worth saving.
 
 ** Rust
 
-This is the gold standard implementation.
+This is the gold standard implementation, written after the Go edition proved too buggy to maintain.
 
 *** notes
 
