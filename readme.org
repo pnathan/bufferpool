@@ -12,12 +12,18 @@ If you happen upon this project and think that, yes, you'd like to help, or if y
 
 ** Python
 
-This is a prototype, used for testing ideas and experiementing.
+This is a prototype, used for testing ideas and experimenting.
 
 *** notes
 
 The Python library is intentionally "pure" stdlib Python, not using any third party packages.  This
 simplifies testing, deployments, etc.
+
+*** building and testing
+
+#+begin_src sh
+python3 -m unittest test_bufferpool.py -v
+#+end_src
 
 ** Go
 
@@ -27,27 +33,60 @@ This will be used in my own projects.
 
 ** Rust
 
-This will be the gold standard implementation.
+This is the gold standard implementation.
 
 *** notes
 
-The top-level concept will be to load a block of data into pool and then mutate it via get/write from there.
+The top-level concept is to load a block of data into pool and then mutate it via get/write from there.
 
 From a pure refchecking perspective, the conventional references are difficult to address with a lifetime.
 
-Dataframes are therefore Box<T> for now.
+Dataframes use Arc<T> with copy-on-write semantics for efficient sharing and mutation.
 
+*** features
 
+- Flexible storage backends: Memory-based (MemPool) and disk-based (DiskPool) frame pools
+- Pluggable eviction strategies: Bottom eviction and random eviction algorithms
+- Copy-on-write semantics: Efficient data sharing with Arc-based memory management
+- Thread safety: Safe concurrent access with proper synchronization
+- Iterator support: Transparent caching during iteration
+- Comprehensive testing: Integration tests with forced cache evictions and benchmarking
+
+*** building and testing
+
+#+begin_src sh
+cd rust
+cargo build
+cargo test
+cargo clippy --all-targets --all-features
+cargo fmt --all -- --check
+#+end_src
+
+*** benchmarking
+
+#+begin_src sh
+cd rust
+cargo run --bin benchmark_runner
+cargo bench
+#+end_src
 
 ** Common Lisp
 
-Sophisticated projects.
+Planned. Sophisticated projects.
+
+* ci/cd
+
+GitHub Actions run on every push and pull request:
+
+- *Test*: ~cargo test~ on stable Rust
+- *Clippy*: ~cargo clippy --all-targets --all-features -- -D warnings~
+- *Format*: ~cargo fmt --all -- --check~
 
 * license
 
   (C) Affero GPL v 3.0 - https://www.gnu.org/licenses/agpl-3.0.en.html
 
-  This means, in short, you MUST use share all source code this is linked or associated with.
+  This means, in short, you MUST share all source code this is linked or associated with.
 
   Contact me if you want to use it commercially.
 

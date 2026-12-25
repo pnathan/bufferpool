@@ -1,4 +1,4 @@
-module gitlab.com/pnathan/bufferpool
+module github.com/pnathan/bufferpool/go
 
 go 1.19
 

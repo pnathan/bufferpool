@@ -3,7 +3,7 @@ package main
 import (
 	"fmt"
 
-	"gitlab.com/pnathan/bufferpool/src/bufferpool"
+	"github.com/pnathan/bufferpool/go/src/bufferpool"
 )
 
 func main() {
