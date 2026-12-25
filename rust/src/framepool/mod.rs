@@ -43,7 +43,7 @@ impl<T> PageFrame<T> {
 
     pub fn unpin(&self) {
         let mut inner = self.mutex.lock().unwrap();
-        inner.pins -= 1;
+        inner.pins = inner.pins.saturating_sub(1);
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -449,6 +449,23 @@ mod tests {
 
         frame.unpin();
         assert!(!frame.is_pinned()); // Now unpinned
+    }
+
+    #[test]
+    fn test_page_frame_unpin_no_underflow() {
+        // unpin on an unpinned frame should not panic or underflow
+        let frame = PageFrame::new(42);
+        assert!(!frame.is_pinned());
+        frame.unpin();
+        assert!(!frame.is_pinned());
+        frame.unpin();
+        assert!(!frame.is_pinned());
+
+        // pin then unpin extra times should also be safe
+        frame.pin();
+        frame.unpin();
+        frame.unpin();
+        assert!(!frame.is_pinned());
     }
 
     #[test]
