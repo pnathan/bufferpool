@@ -15,10 +15,8 @@
 //!
 //! # Known Issues
 //!
-//! See the following issues for known defects:
+//! See the following issue for a known defect:
 //! - [issue #14](https://github.com/pnathan/bufferpool/issues/14): `get_page` boundary check off-by-one
-//! - [issue #13](https://github.com/pnathan/bufferpool/issues/13): `SlabMapper::flush` data loss
-//! - [issue #17](https://github.com/pnathan/bufferpool/issues/17): `SlabMapper::load` is a no-op
 
 use rand::{Rng, thread_rng};
 use std::collections::HashMap;
@@ -397,24 +395,32 @@ where
 
 /// Maps a flat sequence of elements onto buffer pool pages with a fixed stride.
 ///
-/// `SlabMapper` divides a sequence into chunks of `stride` elements, storing
-/// each chunk on a separate buffer pool page. This provides a vec-like
-/// abstraction over the buffer pool.
+/// Each page stores up to `stride` elements as a `Vec<T>`. The backing frame
+/// pool stores `Vec<T>` values, where each vector represents one page chunk.
 ///
-/// # Warning
+/// # Examples
 ///
-/// The current implementation has significant defects:
-/// - [`flush`](Self::flush) only stores the **first** element of each stride,
-///   discarding the rest. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
-/// - [`load`](Self::load) is a no-op. See [issue #17](https://github.com/pnathan/bufferpool/issues/17).
-/// - [`get`](Self::get) returns the page's first element regardless of the
-///   requested index within the stride.
+/// ```
+/// use bufferpool::bufferpool::SlabMapper;
+/// use bufferpool::framepool::{MemPool, FramePool};
+///
+/// let mut pool = MemPool::<Vec<i32>>::new();
+/// let mut mapper = SlabMapper::new(5, &mut pool, 3);
+/// mapper.flush(vec![10, 20, 30, 40, 50]).unwrap();
+///
+/// assert_eq!(mapper.get(0), Some(10));
+/// assert_eq!(mapper.get(1), Some(20));
+/// assert_eq!(mapper.get(2), Some(30));
+/// assert_eq!(mapper.get(3), Some(40));
+/// assert_eq!(mapper.get(4), Some(50));
+/// ```
 pub struct SlabMapper<'a, T>
 where
     T: Clone,
 {
-    slab: BufferPool<'a, T>,
+    slab: BufferPool<'a, Vec<T>>,
     stride: usize,
+    total_items: usize,
 }
 
 impl<'a, T> SlabMapper<'a, T>
@@ -423,75 +429,43 @@ where
 {
     /// Creates a new `SlabMapper` with the given buffer pool size and stride.
     ///
+    /// The backing frame pool must store `Vec<T>` values (one vec per page).
     /// Uses [`bottom_evictor`] as the eviction strategy.
-    pub fn new(size: usize, pool: &'a mut dyn framepool::FramePool<T>, stride: usize) -> Self {
+    pub fn new(size: usize, pool: &'a mut dyn framepool::FramePool<Vec<T>>, stride: usize) -> Self {
         SlabMapper {
             slab: BufferPool::new(size, pool, bottom_evictor),
             stride,
+            total_items: 0,
         }
     }
 
-    /// Load data from the backing store.
-    ///
-    /// # Warning
-    ///
-    /// This method is currently a **no-op** — it only calls `ensure_allocation(0)`
-    /// and does not load any data. See [issue #17](https://github.com/pnathan/bufferpool/issues/17).
-    pub fn load(&mut self) -> Result<(), String> {
-        self.slab.ensure_allocation(0)?;
-        Ok(())
+    /// Returns the total number of items stored in the slab.
+    pub fn len(&self) -> usize {
+        self.total_items
+    }
+
+    /// Returns `true` if the slab contains no items.
+    pub fn is_empty(&self) -> bool {
+        self.total_items == 0
     }
 
     /// Writes a sequence of elements to the slab, distributed across pages.
     ///
-    /// # Warning
-    ///
-    /// Only the **first** element of each stride is stored. For `stride > 1`,
-    /// data is silently lost. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
+    /// Elements are chunked into groups of `stride` and each chunk is stored
+    /// as a `Vec<T>` on a separate page. The final chunk may have fewer than
+    /// `stride` elements.
     pub fn flush(&mut self, seq: Vec<T>) -> Result<(), String> {
+        self.total_items = seq.len();
         let required_allocation = seq.len().div_ceil(self.stride);
         self.slab
             .ensure_allocation(required_allocation as FramePoolId)?;
 
-        // Phase 1: Write to backing store (external, out of our control)
-        // If this fails, nothing has been modified yet, so we can safely return error
-        for i in 0..required_allocation {
-            let bottom = i * self.stride;
-            if bottom < seq.len() {
-                let data_arc = Arc::new(seq[bottom].clone());
-                self.slab
-                    .frame_pool
-                    .put_frame(i as FramePoolId, data_arc)
-                    .map_err(|e| {
-                        format!("Failed to write to backing store at frame {}: {}", i, e)
-                    })?;
-            }
-        }
-
-        // Phase 2: Update BufferPool (under our control)
-        // If this fails after backing store writes succeeded, we have inconsistent state
-        // But per your requirement, both must succeed, so we continue trying all updates
-        let mut buffer_errors = Vec::new();
-
-        for i in 0..required_allocation {
-            let bottom = i * self.stride;
-            if bottom < seq.len()
-                && let Err(e) = self.slab.put_page(i as FramePoolId, seq[bottom].clone())
-            {
-                buffer_errors.push((i, e));
-            }
-        }
-
-        // If any buffer updates failed, report all failures
-        if !buffer_errors.is_empty() {
-            let error_msgs: Vec<String> = buffer_errors
-                .into_iter()
-                .map(|(frame, err)| format!("Frame {}: {}", frame, err))
-                .collect();
-            return Err(format!(
-                "BufferPool updates failed: {}",
-                error_msgs.join("; ")
-            ));
+        for (i, chunk) in seq.chunks(self.stride).enumerate() {
+            let chunk_vec: Vec<T> = chunk.to_vec();
+            self.slab
+                .frame_pool
+                .put_frame(i as FramePoolId, Arc::new(chunk_vec))
+                .map_err(|e| format!("Failed to write to backing store at frame {}: {}", i, e))?;
         }
 
         Ok(())
@@ -499,14 +473,18 @@ where
 
     /// Returns the element at the given index in the slab.
     ///
-    /// # Warning
-    ///
-    /// Due to the data loss in [`flush`](Self::flush), this returns the first
-    /// element of the page containing `idx`, not the element at position
-    /// `idx % stride` within that page. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
+    /// Computes the page index as `idx / stride` and the offset within the
+    /// page as `idx % stride`, then returns the element at that offset.
+    /// Returns `None` if the index is out of bounds.
     pub fn get(&mut self, idx: usize) -> Option<T> {
+        if idx >= self.total_items {
+            return None;
+        }
         let page_idx = (idx / self.stride) as FramePoolId;
-        self.slab.get_page(page_idx).map(|page| page.data())
+        let offset = idx % self.stride;
+        self.slab
+            .get_page(page_idx)
+            .and_then(|page| page.data().get(offset).cloned())
     }
 }
 
@@ -895,47 +873,57 @@ mod tests {
 
     #[test]
     fn test_slab_mapper_new() {
-        let mut mem_pool = MemPool::<i32>::new();
+        let mut mem_pool = MemPool::<Vec<i32>>::new();
         let mapper = SlabMapper::new(5, &mut mem_pool, 10);
         assert_eq!(mapper.stride, 10);
-    }
-
-    #[test]
-    fn test_slab_mapper_load() {
-        let mut mem_pool = MemPool::<i32>::new();
-        let mut mapper = SlabMapper::new(5, &mut mem_pool, 10);
-
-        let result = mapper.load();
-        assert!(result.is_ok());
-        assert_eq!(mem_pool.size(), 0); // ensure_allocation(0) doesn't resize
+        assert!(mapper.is_empty());
+        assert_eq!(mapper.len(), 0);
     }
 
     #[test]
     fn test_slab_mapper_flush() {
-        let mut mem_pool = MemPool::<i32>::new();
+        let mut mem_pool = MemPool::<Vec<i32>>::new();
         let mut mapper = SlabMapper::new(5, &mut mem_pool, 3);
 
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         mapper.flush(data).unwrap();
 
+        assert_eq!(mapper.len(), 10);
+        assert!(!mapper.is_empty());
+
+        // Drop mapper to release the borrow, then check pool size
+        drop(mapper);
         // Should have allocated 4 pages (10 items / 3 stride = 4 pages)
         assert_eq!(mem_pool.size(), 4);
     }
 
     #[test]
     fn test_slab_mapper_get() {
-        let mut mem_pool = MemPool::<i32>::new();
+        let mut mem_pool = MemPool::<Vec<i32>>::new();
         let mut mapper = SlabMapper::new(5, &mut mem_pool, 3);
 
         let data = vec![10, 20, 30, 40, 50];
         mapper.flush(data).unwrap();
 
-        // Get items from different pages
-        let val = mapper.get(0);
-        assert_eq!(val, Some(10));
+        // Every index should return the correct element
+        assert_eq!(mapper.get(0), Some(10));
+        assert_eq!(mapper.get(1), Some(20));
+        assert_eq!(mapper.get(2), Some(30));
+        assert_eq!(mapper.get(3), Some(40));
+        assert_eq!(mapper.get(4), Some(50));
+    }
 
-        let val = mapper.get(3);
-        assert_eq!(val, Some(40));
+    #[test]
+    fn test_slab_mapper_get_out_of_bounds() {
+        let mut mem_pool = MemPool::<Vec<i32>>::new();
+        let mut mapper = SlabMapper::new(2, &mut mem_pool, 2);
+
+        let data = vec![10, 20, 30];
+        mapper.flush(data).unwrap();
+
+        assert_eq!(mapper.get(100), None);
+        assert_eq!(mapper.get(3), None); // Only 3 items (0,1,2)
+        assert_eq!(mapper.get(4), None);
     }
 
     #[test]
@@ -943,7 +931,7 @@ mod tests {
         let test_dir = "/tmp/test_slabmapper_disk";
         let _ = std::fs::remove_dir_all(test_dir);
 
-        let mut disk_pool = framepool::DiskPool::new::<String>(test_dir);
+        let mut disk_pool = framepool::DiskPool::new::<Vec<String>>(test_dir);
         let mut mapper = SlabMapper::new(3, &mut disk_pool, 2);
 
         let data = vec![
@@ -956,11 +944,11 @@ mod tests {
 
         mapper.flush(data).unwrap();
 
-        let val = mapper.get(0);
-        assert_eq!(val, Some("a".to_string()));
-
-        let val = mapper.get(2);
-        assert_eq!(val, Some("c".to_string()));
+        assert_eq!(mapper.get(0), Some("a".to_string()));
+        assert_eq!(mapper.get(1), Some("b".to_string()));
+        assert_eq!(mapper.get(2), Some("c".to_string()));
+        assert_eq!(mapper.get(3), Some("d".to_string()));
+        assert_eq!(mapper.get(4), Some("e".to_string()));
 
         // Clean up
         let _ = std::fs::remove_dir_all(test_dir);
@@ -1034,8 +1022,7 @@ mod tests {
 
     #[test]
     fn test_slab_mapper_transaction_safety() {
-        // Test that SlabMapper operations are atomic - either both succeed or both fail
-        let mut mem_pool = MemPool::<i32>::new();
+        let mut mem_pool = MemPool::<Vec<i32>>::new();
         let mut mapper = SlabMapper::new(3, &mut mem_pool, 2);
 
         // Test successful case
@@ -1043,24 +1030,22 @@ mod tests {
         let result = mapper.flush(data.clone());
         assert!(result.is_ok(), "Flush should succeed");
 
-        // Verify data was written correctly
+        // Verify ALL data was written correctly (not just first element of each stride)
         for (i, expected) in data.iter().enumerate() {
-            if i % 2 == 0 {
-                // Only first element of each stride is accessible with current impl
-                let val = mapper.get(i);
-                assert_eq!(
-                    val,
-                    Some(*expected),
-                    "Should retrieve correct value at index {}",
-                    i
-                );
-            }
+            let val = mapper.get(i);
+            assert_eq!(
+                val,
+                Some(*expected),
+                "Should retrieve correct value at index {}",
+                i
+            );
         }
 
         // Test with empty data - should handle gracefully
-        let empty_data = vec![];
+        let empty_data: Vec<i32> = vec![];
         let result = mapper.flush(empty_data);
         assert!(result.is_ok(), "Empty flush should succeed");
+        assert!(mapper.is_empty());
     }
 
     #[test]
@@ -1071,21 +1056,6 @@ mod tests {
 
         assert_eq!(format!("{}", no_evict_err), "no evictable pages");
         assert_eq!(format!("{}", no_page_err), "no available pages");
-    }
-
-    #[test]
-    fn test_slab_mapper_get_out_of_bounds() {
-        let mut mem_pool = framepool::MemPool::new();
-        let mut mapper = SlabMapper::new(2, &mut mem_pool, 2);
-        mapper.load().unwrap();
-
-        // Add some data
-        let data = vec![10, 20, 30];
-        mapper.flush(data).unwrap();
-
-        // Try to get out of bounds index
-        assert_eq!(mapper.get(100), None);
-        assert_eq!(mapper.get(4), None);
     }
 
     #[test]
