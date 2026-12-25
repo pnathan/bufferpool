@@ -1,4 +1,25 @@
-use rand;
+//! Buffer pool implementation with pluggable eviction strategies.
+//!
+//! This module provides the core [`BufferPool`] type, which caches a fixed
+//! number of frames in memory while backing them with a larger [`FramePool`](crate::framepool::FramePool).
+//! When the cache is full and a new frame is requested, an eviction strategy
+//! selects a victim frame to write back (if dirty) and remove.
+//!
+//! # Eviction Strategies
+//!
+//! - [`bottom_evictor`]: Evicts the least-recently-used unpinned frame (LRU)
+//! - [`random_evictor`]: Randomly selects an unpinned frame for eviction
+//!
+//! Custom strategies can be implemented as functions matching the
+//! `EvictorFn` signature.
+//!
+//! # Known Issues
+//!
+//! See the following issues for known defects:
+//! - [issue #14](https://github.com/pnathan/bufferpool/issues/14): `get_page` boundary check off-by-one
+//! - [issue #13](https://github.com/pnathan/bufferpool/issues/13): `SlabMapper::flush` data loss
+//! - [issue #17](https://github.com/pnathan/bufferpool/issues/17): `SlabMapper::load` is a no-op
+
 use rand::{Rng, thread_rng};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,17 +28,27 @@ use std::sync::Arc;
 pub use crate::framepool;
 pub use crate::unique_stack;
 
+/// Identifier for a slot within the buffer pool's in-memory cache.
 type BufferPoolId = u64;
+
+/// Identifier for a frame within the backing frame pool.
 type FramePoolId = u64;
 
+/// Function signature for pluggable eviction strategies.
+///
+/// Receives the current cache slots and the LRU stack, and returns the
+/// buffer pool ID of the slot to evict.
 type EvictorFn<T> = fn(
     &[Option<framepool::PageFrame<T>>],
     &unique_stack::UniqueStack<BufferPoolId>,
 ) -> Result<BufferPoolId, BufferPoolErrors>;
 
+/// Errors that can occur during buffer pool operations.
 #[derive(Debug)]
 pub enum BufferPoolErrors {
+    /// No page could be selected for eviction (all candidates are pinned).
     NoEvictablePage,
+    /// The requested page is not available in the backing store.
     NoPageAvailable,
 }
 
@@ -32,6 +63,17 @@ impl std::fmt::Display for BufferPoolErrors {
 
 impl std::error::Error for BufferPoolErrors {}
 
+/// Random eviction strategy.
+///
+/// Randomly selects an unpinned, non-empty slot for eviction. Gives up after
+/// `pages.len()` consecutive pinned candidates, returning
+/// [`BufferPoolErrors::NoEvictablePage`].
+///
+/// # Note
+///
+/// `None` (empty) slots do not increment the trial counter, which could lead
+/// to excessive iterations if the cache state is inconsistent.
+/// See [issue #16](https://github.com/pnathan/bufferpool/issues/16).
 pub fn random_evictor<T>(
     pages: &[Option<framepool::PageFrame<T>>],
     _: &unique_stack::UniqueStack<BufferPoolId>,
@@ -58,6 +100,11 @@ pub fn random_evictor<T>(
     }
 }
 
+/// Bottom (least-recently-used) eviction strategy.
+///
+/// Iterates the LRU stack from bottom (least recently used) to top, returning
+/// the first unpinned, non-empty slot found. Returns
+/// [`BufferPoolErrors::NoEvictablePage`] if all slots are pinned or empty.
 pub fn bottom_evictor<T>(
     pages: &[Option<framepool::PageFrame<T>>],
     lru: &unique_stack::UniqueStack<BufferPoolId>,
@@ -80,6 +127,35 @@ where
     Err(BufferPoolErrors::NoEvictablePage)
 }
 
+/// A fixed-size in-memory cache over a larger backing [`FramePool`](crate::framepool::FramePool).
+///
+/// `BufferPool` keeps at most `size` frames loaded in memory. When a frame is
+/// requested that is not cached and the pool is full, the configured eviction
+/// strategy selects a victim slot. If the victim is dirty, it is written back
+/// to the backing store before being replaced.
+///
+/// # Type Parameters
+///
+/// - `'a`: Lifetime of the mutable borrow of the backing frame pool
+/// - `T`: The type of data stored in each frame (must be `Clone`)
+///
+/// # Examples
+///
+/// ```
+/// use bufferpool::bufferpool::{BufferPool, bottom_evictor};
+/// use bufferpool::framepool::{MemPool, FramePool};
+/// use std::sync::Arc;
+///
+/// let mut pool = MemPool::new();
+/// pool.resize(10).unwrap();
+/// for i in 0..10 {
+///     pool.put_frame(i, Arc::new(i)).unwrap();
+/// }
+///
+/// let mut bp = BufferPool::new(3, &mut pool, bottom_evictor);
+/// let page = bp.get_page(0).unwrap();
+/// assert_eq!(page.data(), 0);
+/// ```
 pub struct BufferPool<'a, T>
 where
     T: Clone,
@@ -104,7 +180,29 @@ where
     frame_pool: &'a mut dyn framepool::FramePool<T>,
 }
 
-// Iterator for BufferPool that yields the data T from each frame
+/// Iterator over all frames in a [`BufferPool`], yielding cloned data.
+///
+/// Created by calling [`into_iter`](IntoIterator::into_iter) on a `&mut BufferPool`.
+/// Iteration transparently loads frames from the backing store, evicting as
+/// needed. Each item is a clone of the frame's data (`T`).
+///
+/// # Examples
+///
+/// ```
+/// use bufferpool::bufferpool::{BufferPool, bottom_evictor};
+/// use bufferpool::framepool::{MemPool, FramePool};
+/// use std::sync::Arc;
+///
+/// let mut pool = MemPool::new();
+/// pool.resize(5).unwrap();
+/// for i in 0..5u64 {
+///     pool.put_frame(i, Arc::new((i * 10) as i32)).unwrap();
+/// }
+///
+/// let mut bp = BufferPool::new(2, &mut pool, bottom_evictor);
+/// let all: Vec<i32> = (&mut bp).into_iter().collect();
+/// assert_eq!(all, vec![0, 10, 20, 30, 40]);
+/// ```
 pub struct BufferPoolIterator<'a, T>
 where
     T: Clone,
@@ -228,7 +326,18 @@ where
     }
 
     /// Returns a reference to the page at the given index, loading it if necessary.
-    /// Updates the LRU tracking for the page.
+    ///
+    /// If the page is not cached and the pool is full, the eviction strategy
+    /// selects a victim. Dirty victims are written back to the backing store.
+    /// The LRU tracking is updated on every access.
+    ///
+    /// Returns `None` if the index is out of bounds or the page cannot be loaded.
+    ///
+    /// # Note
+    ///
+    /// The bounds check uses `>` instead of `>=`, so an index exactly equal to
+    /// the pool size passes the guard and fails downstream. See
+    /// [issue #14](https://github.com/pnathan/bufferpool/issues/14).
     pub fn get_page(&mut self, frame_idx: FramePoolId) -> Option<&framepool::PageFrame<T>> {
         // If this is beyond the size of the backing frame, then we can't get the page.
         if frame_idx > self.frame_pool.size() {
@@ -286,6 +395,20 @@ where
     }
 }
 
+/// Maps a flat sequence of elements onto buffer pool pages with a fixed stride.
+///
+/// `SlabMapper` divides a sequence into chunks of `stride` elements, storing
+/// each chunk on a separate buffer pool page. This provides a vec-like
+/// abstraction over the buffer pool.
+///
+/// # Warning
+///
+/// The current implementation has significant defects:
+/// - [`flush`](Self::flush) only stores the **first** element of each stride,
+///   discarding the rest. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
+/// - [`load`](Self::load) is a no-op. See [issue #17](https://github.com/pnathan/bufferpool/issues/17).
+/// - [`get`](Self::get) returns the page's first element regardless of the
+///   requested index within the stride.
 pub struct SlabMapper<'a, T>
 where
     T: Clone,
@@ -298,6 +421,9 @@ impl<'a, T> SlabMapper<'a, T>
 where
     T: Clone,
 {
+    /// Creates a new `SlabMapper` with the given buffer pool size and stride.
+    ///
+    /// Uses [`bottom_evictor`] as the eviction strategy.
     pub fn new(size: usize, pool: &'a mut dyn framepool::FramePool<T>, stride: usize) -> Self {
         SlabMapper {
             slab: BufferPool::new(size, pool, bottom_evictor),
@@ -305,11 +431,23 @@ where
         }
     }
 
+    /// Load data from the backing store.
+    ///
+    /// # Warning
+    ///
+    /// This method is currently a **no-op** — it only calls `ensure_allocation(0)`
+    /// and does not load any data. See [issue #17](https://github.com/pnathan/bufferpool/issues/17).
     pub fn load(&mut self) -> Result<(), String> {
         self.slab.ensure_allocation(0)?;
         Ok(())
     }
 
+    /// Writes a sequence of elements to the slab, distributed across pages.
+    ///
+    /// # Warning
+    ///
+    /// Only the **first** element of each stride is stored. For `stride > 1`,
+    /// data is silently lost. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
     pub fn flush(&mut self, seq: Vec<T>) -> Result<(), String> {
         let required_allocation = seq.len().div_ceil(self.stride);
         self.slab
@@ -359,6 +497,13 @@ where
         Ok(())
     }
 
+    /// Returns the element at the given index in the slab.
+    ///
+    /// # Warning
+    ///
+    /// Due to the data loss in [`flush`](Self::flush), this returns the first
+    /// element of the page containing `idx`, not the element at position
+    /// `idx % stride` within that page. See [issue #13](https://github.com/pnathan/bufferpool/issues/13).
     pub fn get(&mut self, idx: usize) -> Option<T> {
         let page_idx = (idx / self.stride) as FramePoolId;
         self.slab.get_page(page_idx).map(|page| page.data())
@@ -1023,7 +1168,7 @@ mod tests {
         let collected: Vec<i32> = (&mut bp).into_iter().collect();
         let sum: i32 = collected.iter().sum();
 
-        assert_eq!(sum, 0 + 10 + 20 + 30 + 40); // 100
+        assert_eq!(sum, 100);
         assert_eq!(collected.len(), 5);
 
         // Note: Can't check internal state after consuming the iterator

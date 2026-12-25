@@ -1,6 +1,6 @@
 * bufferpool
 
-Different implementations of bufferpool.
+High-performance buffer pool implementations in multiple languages.
 
 Designed around prior experiences with "larger than memory" problems. Data analysis, append-only databases, etc.
 All things I've done professionally or personally.
@@ -8,46 +8,88 @@ All things I've done professionally or personally.
 If you happen upon this project and think that, yes, you'd like to help, or if you want to use it, I welcome help
 (but I'll be quite stubborn about the license).
 
+* goal
+
+High-performance buffer pool implementations in Go, Python, and Common Lisp.
+Rust serves as the reference implementation for correctness and performance characteristics.
+
 * implementation languages.
+
+** Rust (reference implementation)
+
+The most complete implementation. Serves as the reference for correctness and performance.
+
+*** notes
+
+The top-level concept is to load a block of data into pool and then mutate it via get/write from there.
+
+From a pure refchecking perspective, the conventional references are difficult to address with a lifetime.
+
+Dataframes use Arc<T> with copy-on-write semantics for efficient sharing and mutation.
+
+*** features
+
+- Flexible storage backends: Memory-based (MemPool) and disk-based (DiskPool) frame pools
+- Pluggable eviction strategies: Bottom eviction and random eviction algorithms
+- Copy-on-write semantics: Efficient data sharing with Arc-based memory management
+- Thread safety: Safe concurrent access with proper synchronization
+- Iterator support: Transparent caching during iteration
+- Comprehensive testing: Integration tests with forced cache evictions and benchmarking
+
+*** building and testing
+
+#+begin_src sh
+cd rust
+cargo build
+cargo test
+cargo clippy --all-targets --all-features
+cargo fmt --all -- --check
+#+end_src
+
+*** benchmarking
+
+#+begin_src sh
+cd rust
+cargo run --bin benchmark_runner
+cargo bench
+#+end_src
 
 ** Python
 
-This is a prototype, used for testing ideas and experiementing.
+Target: high-performance. Currently a prototype for testing ideas and experimenting.
 
 *** notes
 
 The Python library is intentionally "pure" stdlib Python, not using any third party packages.  This
 simplifies testing, deployments, etc.
 
+*** building and testing
+
+#+begin_src sh
+python3 -m unittest test_bufferpool.py -v
+#+end_src
+
 ** Go
 
-Go: half done.
-
-This will be used in my own projects.
-
-** Rust
-
-This will be the gold standard implementation.
-
-*** notes
-
-The top-level concept will be to load a block of data into pool and then mutate it via get/write from there.
-
-From a pure refchecking perspective, the conventional references are difficult to address with a lifetime.
-
-Dataframes are therefore Box<T> for now.
-
-
+Target: high-performance. Current implementation has correctness issues that need to be addressed.
 
 ** Common Lisp
 
-Sophisticated projects.
+Target: high-performance. An early experimental implementation exists on the ~issue-2-common-lisp~ branch.
+
+* ci/cd
+
+GitHub Actions run on every push and pull request:
+
+- *Test*: ~cargo test~ on stable Rust
+- *Clippy*: ~cargo clippy --all-targets --all-features -- -D warnings~
+- *Format*: ~cargo fmt --all -- --check~
 
 * license
 
   (C) Affero GPL v 3.0 - https://www.gnu.org/licenses/agpl-3.0.en.html
 
-  This means, in short, you MUST use share all source code this is linked or associated with.
+  This means, in short, you MUST share all source code this is linked or associated with.
 
   Contact me if you want to use it commercially.
 
