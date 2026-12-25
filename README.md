@@ -1,19 +1,23 @@
 # bufferpool
 
-Different implementations of a buffer pool, designed around prior experiences with "larger than memory" problems: data analysis, append-only databases, etc.
+High-performance buffer pool implementations in multiple languages, designed around prior experiences with "larger than memory" problems: data analysis, append-only databases, etc.
+
+## Goal
+
+High-performance buffer pool implementations in **Go**, **Python**, and **Common Lisp**. Rust serves as the reference implementation for correctness and performance characteristics.
 
 ## Implementations
 
-| Language | Status | Description |
-|----------|--------|-------------|
-| **Rust** | Gold standard | Full-featured with `Arc<T>` copy-on-write, pluggable eviction, `MemPool`/`DiskPool` backends, iterator support, and benchmarking. Written after the Go edition proved too buggy to maintain. |
-| **Python** | Prototype | Pure stdlib Python for testing ideas and experimenting |
-| **Go** | Abandoned | Became excessively buggy; superseded by the Rust implementation |
-| **Common Lisp** | Planned | Future sophisticated implementation |
+| Language | Role | Status |
+|----------|------|--------|
+| **Rust** | Reference implementation | Most complete. `Arc<T>` copy-on-write, pluggable eviction, `MemPool`/`DiskPool` backends, iterator support, benchmarking |
+| **Python** | Target: high-performance | Prototype for testing ideas. Pure stdlib, no third-party dependencies |
+| **Go** | Target: high-performance | Has correctness issues that need addressing |
+| **Common Lisp** | Target: high-performance | Early experimental implementation on `issue-2-common-lisp` branch |
 
-## Rust (Gold Standard)
+## Rust (Reference Implementation)
 
-The Rust implementation is the most complete and serves as the reference.
+The Rust implementation is the most complete and serves as the reference for correctness and performance.
 
 ### Features
 
@@ -74,17 +78,21 @@ cargo run --bin benchmark_runner
 cargo bench
 ```
 
-## Python (Prototype)
+## Python
 
-Pure stdlib Python, no third-party dependencies.
+Target: high-performance. Currently a prototype for testing ideas. Pure stdlib, no third-party dependencies.
 
 ```sh
 python3 -m unittest test_bufferpool.py -v
 ```
 
-## Go (Abandoned)
+## Go
 
-The Go implementation became excessively buggy and was superseded by the Rust edition. Kept for historical reference. See `go/src/bufferpool/`.
+Target: high-performance. The current implementation has correctness issues that need to be addressed. See `go/src/bufferpool/`.
+
+## Common Lisp
+
+Target: high-performance. An early experimental implementation exists on the `issue-2-common-lisp` branch.
 
 ## CI/CD
 

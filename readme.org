@@ -1,6 +1,6 @@
 * bufferpool
 
-Different implementations of bufferpool.
+High-performance buffer pool implementations in multiple languages.
 
 Designed around prior experiences with "larger than memory" problems. Data analysis, append-only databases, etc.
 All things I've done professionally or personally.
@@ -8,30 +8,16 @@ All things I've done professionally or personally.
 If you happen upon this project and think that, yes, you'd like to help, or if you want to use it, I welcome help
 (but I'll be quite stubborn about the license).
 
+* goal
+
+High-performance buffer pool implementations in Go, Python, and Common Lisp.
+Rust serves as the reference implementation for correctness and performance characteristics.
+
 * implementation languages.
 
-** Python
+** Rust (reference implementation)
 
-This is a prototype, used for testing ideas and experimenting.
-
-*** notes
-
-The Python library is intentionally "pure" stdlib Python, not using any third party packages.  This
-simplifies testing, deployments, etc.
-
-*** building and testing
-
-#+begin_src sh
-python3 -m unittest test_bufferpool.py -v
-#+end_src
-
-** Go
-
-Abandoned. The Go implementation became excessively buggy and was not worth saving.
-
-** Rust
-
-This is the gold standard implementation, written after the Go edition proved too buggy to maintain.
+The most complete implementation. Serves as the reference for correctness and performance.
 
 *** notes
 
@@ -68,9 +54,28 @@ cargo run --bin benchmark_runner
 cargo bench
 #+end_src
 
+** Python
+
+Target: high-performance. Currently a prototype for testing ideas and experimenting.
+
+*** notes
+
+The Python library is intentionally "pure" stdlib Python, not using any third party packages.  This
+simplifies testing, deployments, etc.
+
+*** building and testing
+
+#+begin_src sh
+python3 -m unittest test_bufferpool.py -v
+#+end_src
+
+** Go
+
+Target: high-performance. Current implementation has correctness issues that need to be addressed.
+
 ** Common Lisp
 
-Planned. Sophisticated projects.
+Target: high-performance. An early experimental implementation exists on the ~issue-2-common-lisp~ branch.
 
 * ci/cd
 
