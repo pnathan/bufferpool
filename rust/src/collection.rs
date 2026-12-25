@@ -1,4 +1,4 @@
-use crate::bufferpool::{bottom_evictor, BufferPool};
+use crate::bufferpool::{BufferPool, bottom_evictor};
 use crate::framepool::FramePool;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -29,7 +29,6 @@ struct SourceInfo {
     start_page: u64,
     stride: usize,
     item_count: usize,
-    page_count: u64,
 }
 
 /// A Collection provides a unified, iterable, and indexable view over
@@ -67,13 +66,12 @@ where
                 // A stride of 0 is invalid.
                 continue;
             }
-            let page_count = ((item_count + stride - 1) / stride) as u64;
+            let page_count = item_count.div_ceil(stride) as u64;
 
             let info = SourceInfo {
                 start_page: page_counter,
                 stride,
                 item_count,
-                page_count,
             };
             source_info.push(info);
 
@@ -102,6 +100,11 @@ where
         self.total_items
     }
 
+    /// Returns `true` if the collection contains no items.
+    pub fn is_empty(&self) -> bool {
+        self.total_items == 0
+    }
+
     /// Retrieves an item by its global index.
     ///
     /// This method provides indexed access to the collection's data. It handles
@@ -121,12 +124,9 @@ where
                 let page_id = info.start_page + page_offset as u64;
 
                 let mut bp = self.buffer_pool.borrow_mut();
-                if let Some(page_frame) = bp.get_page(page_id) {
-                    let page_data = page_frame.data(); // Arc<Vec<Arc<T>>>
-                    return Some(page_data[item_offset].clone());
-                } else {
-                    return None;
-                }
+                let page_frame = bp.get_page(page_id)?;
+                let page_data = page_frame.data();
+                return Some(page_data[item_offset].clone());
             }
             items_seen += info.item_count;
         }

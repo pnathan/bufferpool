@@ -1,15 +1,11 @@
 use bufferpool::collection::{Collection, DataSource};
-use bufferpool::framepool::{FramePool, MemPool};
+use bufferpool::framepool::MemPool;
 use std::sync::Arc;
 
 #[test]
 fn test_collection_initialization_and_len() {
-    let data1: Vec<Arc<String>> = (0..10)
-        .map(|i| Arc::new(format!("data1_{}", i)))
-        .collect();
-    let data2: Vec<Arc<String>> = (0..5)
-        .map(|i| Arc::new(format!("data2_{}", i)))
-        .collect();
+    let data1: Vec<Arc<String>> = (0..10).map(|i| Arc::new(format!("data1_{}", i))).collect();
+    let data2: Vec<Arc<String>> = (0..5).map(|i| Arc::new(format!("data2_{}", i))).collect();
 
     let source1 = DataSource::new(data1, 3);
     let source2 = DataSource::new(data2, 2);
@@ -22,12 +18,8 @@ fn test_collection_initialization_and_len() {
 
 #[test]
 fn test_collection_get() {
-    let data1: Vec<Arc<String>> = (0..10)
-        .map(|i| Arc::new(format!("data1_{}", i)))
-        .collect();
-    let data2: Vec<Arc<String>> = (0..5)
-        .map(|i| Arc::new(format!("data2_{}", i)))
-        .collect();
+    let data1: Vec<Arc<String>> = (0..10).map(|i| Arc::new(format!("data1_{}", i))).collect();
+    let data2: Vec<Arc<String>> = (0..5).map(|i| Arc::new(format!("data2_{}", i))).collect();
 
     let source1 = DataSource::new(data1, 3); // 4 pages
     let source2 = DataSource::new(data2, 2); // 3 pages
@@ -51,12 +43,8 @@ fn test_collection_get() {
 
 #[test]
 fn test_collection_iteration() {
-    let data1: Vec<Arc<String>> = (0..10)
-        .map(|i| Arc::new(format!("data1_{}", i)))
-        .collect();
-    let data2: Vec<Arc<String>> = (0..5)
-        .map(|i| Arc::new(format!("data2_{}", i)))
-        .collect();
+    let data1: Vec<Arc<String>> = (0..10).map(|i| Arc::new(format!("data1_{}", i))).collect();
+    let data2: Vec<Arc<String>> = (0..5).map(|i| Arc::new(format!("data2_{}", i))).collect();
 
     let source1 = DataSource::new(data1.clone(), 3);
     let source2 = DataSource::new(data2.clone(), 2);
@@ -77,12 +65,8 @@ fn test_collection_iteration() {
 
 #[test]
 fn test_collection_into_iter() {
-    let data1: Vec<Arc<String>> = (0..8)
-        .map(|i| Arc::new(format!("d1_{}", i)))
-        .collect();
-    let data2: Vec<Arc<String>> = (0..6)
-        .map(|i| Arc::new(format!("d2_{}", i)))
-        .collect();
+    let data1: Vec<Arc<String>> = (0..8).map(|i| Arc::new(format!("d1_{}", i))).collect();
+    let data2: Vec<Arc<String>> = (0..6).map(|i| Arc::new(format!("d2_{}", i))).collect();
 
     let source1 = DataSource::new(data1.clone(), 4);
     let source2 = DataSource::new(data2.clone(), 3);
