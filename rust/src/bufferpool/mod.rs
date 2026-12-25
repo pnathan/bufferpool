@@ -454,18 +454,51 @@ where
     /// Elements are chunked into groups of `stride` and each chunk is stored
     /// as a `Vec<T>` on a separate page. The final chunk may have fewer than
     /// `stride` elements.
+    ///
+    /// Uses a two-phase commit to maintain consistency between the backing
+    /// store and the buffer pool's in-memory cache:
+    /// - Phase 1: Write all chunks to the backing store. If this fails,
+    ///   nothing has been modified in the buffer pool.
+    /// - Phase 2: Update the buffer pool's in-memory cache. Errors are
+    ///   collected and reported together so the caller knows which frames
+    ///   failed to update.
     pub fn flush(&mut self, seq: Vec<T>) -> Result<(), String> {
         self.total_items = seq.len();
         let required_allocation = seq.len().div_ceil(self.stride);
         self.slab
             .ensure_allocation(required_allocation as FramePoolId)?;
 
-        for (i, chunk) in seq.chunks(self.stride).enumerate() {
-            let chunk_vec: Vec<T> = chunk.to_vec();
+        let chunks: Vec<Vec<T>> = seq.chunks(self.stride).map(|c| c.to_vec()).collect();
+
+        // Phase 1: Write to backing store (external, out of our control).
+        // If this fails, nothing has been modified in the buffer pool cache.
+        for (i, chunk) in chunks.iter().enumerate() {
             self.slab
                 .frame_pool
-                .put_frame(i as FramePoolId, Arc::new(chunk_vec))
+                .put_frame(i as FramePoolId, Arc::new(chunk.clone()))
                 .map_err(|e| format!("Failed to write to backing store at frame {}: {}", i, e))?;
+        }
+
+        // Phase 2: Update BufferPool in-memory cache (under our control).
+        // If this fails after backing store writes succeeded, the cache may
+        // be inconsistent with the backing store. Collect all errors and
+        // report them together.
+        let mut buffer_errors = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            if let Err(e) = self.slab.put_page(i as FramePoolId, chunk.clone()) {
+                buffer_errors.push((i, e));
+            }
+        }
+
+        if !buffer_errors.is_empty() {
+            let error_msgs: Vec<String> = buffer_errors
+                .into_iter()
+                .map(|(frame, err)| format!("Frame {}: {}", frame, err))
+                .collect();
+            return Err(format!(
+                "BufferPool cache updates failed (backing store was updated): {}",
+                error_msgs.join("; ")
+            ));
         }
 
         Ok(())
