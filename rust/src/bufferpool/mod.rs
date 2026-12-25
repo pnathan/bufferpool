@@ -656,7 +656,6 @@ mod tests {
         // Load and modify
         let page = bp.get_page(0).unwrap();
         page.put("modified".to_string());
-        page.set_dirty(true);
 
         // Sync the page
         bp.sync_index(0).unwrap();
@@ -692,7 +691,6 @@ mod tests {
         for i in 0..3 {
             let page = bp.get_page(i).unwrap();
             page.put((i * 10 + 1) as i32);
-            page.set_dirty(true);
         }
 
         // Flush all

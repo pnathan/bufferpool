@@ -157,6 +157,7 @@ impl<T> PageFrame<T> {
     pub fn put(&self, data: T) {
         let mut inner = self.mutex.lock().unwrap();
         inner.data = Arc::new(data);
+        inner.dirty = true;
     }
 
     /// Modifies the frame's data using copy-on-write semantics.
@@ -674,6 +675,15 @@ mod tests {
         assert_eq!(frame.data(), 42);
         assert!(!frame.is_pinned());
         assert!(!frame.is_dirty());
+    }
+
+    #[test]
+    fn test_page_frame_put_marks_dirty() {
+        let frame = PageFrame::new(42);
+        assert!(!frame.is_dirty());
+        frame.put(100);
+        assert!(frame.is_dirty(), "put() should mark the frame as dirty");
+        assert_eq!(frame.data(), 100);
     }
 
     #[test]
