@@ -604,7 +604,12 @@ where
     fn get_frame_ref(&mut self, id: u64) -> Result<Arc<T>, String> {
         self.initialize()?;
 
-        let result: T = fs::read_to_string(self.page_path(id))
+        let path = self.page_path(id);
+        if !path.exists() {
+            return Err(format!("Frame {} not initialized", id));
+        }
+
+        let result: T = fs::read_to_string(&path)
             .map_err(|_| "Error reading file".to_string())
             .and_then(|s| {
                 serde_json::from_str(&s).map_err(|_| "Error deserializing".to_string())
@@ -620,24 +625,17 @@ where
             .map_err(|_| "Error serializing".to_string())
             .and_then(|s| {
                 fs::write(self.page_path(idx), s)
-                    .map_err(|x| format!("Error writing file: ${:?}", x))
+                    .map_err(|x| format!("Error writing file: {:?}", x))
             })
     }
 
     fn resize(&mut self, count: u64) -> Result<(), String> {
         self.initialize()?;
         let old_sz = <DiskPool as FramePool<T>>::size(self);
-        // from i from 0 to count, insert a None into the pool at pageid = prior_size + i
-        for i in 0..count {
-            let path = self.page_path(old_sz + i);
-            let b = path.exists();
-            if !b {
-                match fs::write(path, "{}") {
-                    Ok(_) => (),
-                    Err(e) => return Err(format!("Error writing file: {:?}", e)),
-                }
-            }
-        }
+        // Track the new size without creating placeholder files.
+        // Files are created lazily on first put_frame().
+        // This avoids writing invalid JSON (e.g., "{}") that cannot be
+        // deserialized for non-object types.
         self.size = old_sz + count;
         Ok(())
     }
@@ -873,10 +871,19 @@ mod tests {
         <DiskPool as FramePool<i32>>::resize(&mut pool, 3).unwrap();
         assert_eq!(pool.size, 3);
 
-        // Check files were created
+        // Files are NOT created during resize — they are created lazily on put_frame
+        assert!(!Path::new(&format!("{}/page_0", test_dir)).exists());
+
+        // Reading an uninitialized frame returns a clear error
+        let result = <DiskPool as FramePool<i32>>::get_frame_ref(&mut pool, 0);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not initialized"));
+
+        // After put_frame, the file exists and can be read
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 0, Arc::new(42)).unwrap();
         assert!(Path::new(&format!("{}/page_0", test_dir)).exists());
-        assert!(Path::new(&format!("{}/page_1", test_dir)).exists());
-        assert!(Path::new(&format!("{}/page_2", test_dir)).exists());
+        let data = <DiskPool as FramePool<i32>>::get_frame_ref(&mut pool, 0).unwrap();
+        assert_eq!(*data, 42);
 
         <DiskPool as FramePool<i32>>::resize(&mut pool, 2).unwrap();
         assert_eq!(pool.size, 5); // 3 + 2
@@ -893,14 +900,52 @@ mod tests {
         let mut pool = DiskPool::new::<i32>(test_dir);
         <DiskPool as FramePool<i32>>::resize(&mut pool, 5).unwrap();
 
+        // resize doesn't create files, so assess_size returns 0
         let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
-        assert_eq!(size, 5);
+        assert_eq!(size, 0);
+
+        // After put_frame, files exist and assess_size counts them
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 0, Arc::new(1)).unwrap();
+        <DiskPool as FramePool<i32>>::put_frame(&mut pool, 1, Arc::new(2)).unwrap();
+        let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
+        assert_eq!(size, 2);
 
         // Manually create another page file
         fs::write(format!("{}/page_10", test_dir), "{}").unwrap();
 
         let size = <DiskPool as FramePool<i32>>::assess_size(&mut pool).unwrap();
-        assert_eq!(size, 6); // Should count the manually created file
+        assert_eq!(size, 3); // Should count the manually created file
+
+        // Clean up
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn test_diskpool_resize_non_object_types() {
+        // Regression test for issue #10: resize previously wrote "{}" which
+        // could not be deserialized for non-object types like u8, Vec<T>, etc.
+        let test_dir = "/tmp/test_diskpool_non_object";
+        let _ = fs::remove_dir_all(test_dir);
+
+        // Test with u8 (non-object type)
+        {
+            let mut pool = DiskPool::new::<u8>(test_dir);
+            <DiskPool as FramePool<u8>>::resize(&mut pool, 3).unwrap();
+            <DiskPool as FramePool<u8>>::put_frame(&mut pool, 0, Arc::new(42u8)).unwrap();
+            let data = <DiskPool as FramePool<u8>>::get_frame_ref(&mut pool, 0).unwrap();
+            assert_eq!(*data, 42u8);
+        }
+        let _ = fs::remove_dir_all(test_dir);
+
+        // Test with Vec<i32> (non-object type)
+        {
+            let mut pool = DiskPool::new::<Vec<i32>>(test_dir);
+            <DiskPool as FramePool<Vec<i32>>>::resize(&mut pool, 3).unwrap();
+            <DiskPool as FramePool<Vec<i32>>>::put_frame(&mut pool, 0, Arc::new(vec![1, 2, 3]))
+                .unwrap();
+            let data = <DiskPool as FramePool<Vec<i32>>>::get_frame_ref(&mut pool, 0).unwrap();
+            assert_eq!(*data, vec![1, 2, 3]);
+        }
 
         // Clean up
         let _ = fs::remove_dir_all(test_dir);
