@@ -1023,7 +1023,7 @@ mod tests {
         let collected: Vec<i32> = (&mut bp).into_iter().collect();
         let sum: i32 = collected.iter().sum();
 
-        assert_eq!(sum, 0 + 10 + 20 + 30 + 40); // 100
+        assert_eq!(sum, 100);
         assert_eq!(collected.len(), 5);
 
         // Note: Can't check internal state after consuming the iterator
