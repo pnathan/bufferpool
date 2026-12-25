@@ -1,6 +1,36 @@
+//! A stack data structure with uniqueness guarantees.
+//!
+//! [`UniqueStack`] maintains a collection of items where each item appears
+//! at most once. Pushing an existing item moves it to the top (most recently
+//! used position). This is used by the buffer pool for LRU tracking.
+
 use std::collections::HashSet;
 use std::hash::Hash;
 
+/// A stack that guarantees each element appears at most once.
+///
+/// When an element is pushed that already exists, it is removed from its
+/// current position and re-pushed at the top. This makes `UniqueStack` suitable
+/// for LRU (least-recently-used) tracking where accessing an item moves it
+/// to the most-recently-used position.
+///
+/// # Examples
+///
+/// ```
+/// use bufferpool::unique_stack::UniqueStack;
+///
+/// let mut stack = UniqueStack::new();
+/// stack.push(1);
+/// stack.push(2);
+/// stack.push(3);
+/// assert_eq!(stack.top(), Some(3));
+/// assert_eq!(stack.bottom(), Some(1));
+///
+/// // Re-pushing an existing element moves it to the top
+/// stack.push(1);
+/// assert_eq!(stack.top(), Some(1));
+/// assert_eq!(stack.len(), 3); // Still 3 elements, no duplicates
+/// ```
 pub struct UniqueStack<T> {
     order: Vec<T>,
     unique: HashSet<T>,
@@ -10,6 +40,7 @@ impl<T> UniqueStack<T>
 where
     T: Eq + PartialEq + Hash + Clone,
 {
+    /// Creates a new, empty `UniqueStack`.
     pub fn new() -> UniqueStack<T> {
         UniqueStack {
             order: Vec::new(),
@@ -17,6 +48,11 @@ where
         }
     }
 
+    /// Pushes an item onto the top of the stack.
+    ///
+    /// If the item already exists, it is first removed from its current
+    /// position, then pushed at the top. This ensures uniqueness while
+    /// updating the recency order.
     pub fn push(&mut self, item: T) {
         if self.unique.contains(&item) {
             let idx = self.order.iter().position(|x| *x == item).unwrap();
@@ -27,6 +63,9 @@ where
         self.order.push(item);
     }
 
+    /// Removes an item from the stack.
+    ///
+    /// If the item does not exist, this is a no-op.
     pub fn delete(&mut self, item: T) {
         if self.unique.contains(&item) {
             let idx = self.order.iter().position(|x| *x == item).unwrap();
@@ -35,6 +74,9 @@ where
         }
     }
 
+    /// Removes and returns the top (most recently pushed) item.
+    ///
+    /// Returns `None` if the stack is empty.
     pub fn pop(&mut self) -> Option<T> {
         let item = self.order.pop();
         if let Some(x) = item.clone() {
@@ -43,29 +85,36 @@ where
         item
     }
 
-    // Returns the most recently pushed item, or None if the stack is empty.
+    /// Returns a clone of the top (most recently pushed) item without removing it.
+    ///
+    /// Returns `None` if the stack is empty.
     pub fn top(&self) -> Option<T> {
         self.order.last().map(|x| (*x).clone())
     }
 
-    // Returns the least recently pushed item, or None if the stack is empty.
+    /// Returns a clone of the bottom (least recently pushed) item without removing it.
+    ///
+    /// Returns `None` if the stack is empty.
     pub fn bottom(&self) -> Option<T> {
         self.order.first().map(|x| (*x).clone())
     }
 
-    // Returns a copy of the items, in order.
+    /// Returns a copy of all items, ordered from bottom to top.
     pub fn order(&self) -> Vec<T> {
         self.order.iter().map(|x| (*x).clone()).collect()
     }
 
+    /// Returns `true` if the item exists in the stack.
     pub fn contains(&self, item: &T) -> bool {
         self.unique.contains(item)
     }
 
+    /// Returns the number of items in the stack.
     pub fn len(&self) -> u64 {
         self.order.len() as u64
     }
 
+    /// Returns `true` if the stack contains no items.
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
