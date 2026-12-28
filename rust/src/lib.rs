@@ -167,5 +167,6 @@
 //! ```
 
 pub mod bufferpool;
+pub mod collection;
 pub mod framepool;
 pub mod unique_stack;
